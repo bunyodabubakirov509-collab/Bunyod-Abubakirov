@@ -1,0 +1,7 @@
+node_modules/
+.next/
+data/demos/*.dem
+data/demos/*.json
+__pycache__/
+*.pyc
+.env*
