@@ -6,10 +6,23 @@ Nothing is estimated or invented: every number comes from parsed game events.
 Exit code 1 + a JSON error object on stderr if parsing fails.
 """
 import json
+import re
 import sys
 from collections import defaultdict
 
 from demoparser2 import DemoParser
+
+STEAM_ID_RE = re.compile(r"^7656119\d{10}$")
+
+
+def valid_sid(value):
+    """Return the steamid as a string if it is a real Steam64 id, else None."""
+    if value is None:
+        return None
+    text = str(value)
+    if text.endswith(".0"):
+        text = text[:-2]
+    return text if STEAM_ID_RE.match(text) else None
 
 
 def _rows(result):
@@ -21,9 +34,11 @@ def _rows(result):
     return list(result)
 
 
-def _events(parser, name, **kw):
-    out = parser.parse_events(name, **kw)
-    # Multi-event calls can return a list of (event_name, DataFrame) pairs.
+def _events(parser, name):
+    try:
+        out = parser.parse_event(name)
+    except TypeError:
+        out = parser.parse_events([name])
     if isinstance(out, list) and out and isinstance(out[0], tuple):
         out = out[0][1]
     return _rows(out)
@@ -32,6 +47,12 @@ def _events(parser, name, **kw):
 def fail(message, code="PARSE_FAILED"):
     sys.stderr.write(json.dumps({"error": code, "message": message}))
     sys.exit(1)
+
+
+def clean_name(value):
+    if value is None or (isinstance(value, float) and value != value):
+        return None
+    return str(value)
 
 
 def main(path):
@@ -47,96 +68,86 @@ def main(path):
 
     map_name = header.get("map_name") or header.get("map") or "unknown"
 
-    # Players and their steam ids
-    info_rows = _rows(parser.parse_player_info())
     players = {}
-    for row in info_rows:
-        sid = str(row.get("steamid"))
-        if sid and sid != "None":
-            players[sid] = {
-                "steamid": sid,
-                "name": row.get("name") or "unknown",
-                "kills": 0,
-                "deaths": 0,
-                "assists": 0,
-                "headshots": 0,
-                "damage": 0,
-                "mvps": 0,
-                "weapons": defaultdict(int),
-                "utility_damage": 0,
-                "flashes_thrown": 0,
-            }
 
     def player(sid, name):
-        sid = str(sid)
         if sid not in players:
             players[sid] = {
-                "steamid": sid, "name": name or "unknown", "kills": 0, "deaths": 0,
-                "assists": 0, "headshots": 0, "damage": 0, "mvps": 0,
+                "steamid": sid, "name": clean_name(name) or "unknown", "kills": 0, "deaths": 0,
+                "assists": 0, "headshots": 0, "damage": 0, "mvps": None,
                 "weapons": defaultdict(int), "utility_damage": 0, "flashes_thrown": 0,
             }
+        elif players[sid]["name"] == "unknown" and clean_name(name):
+            players[sid]["name"] = clean_name(name)
         return players[sid]
+
+    # Player names from the demo header info
+    for row in _rows(parser.parse_player_info()):
+        sid = valid_sid(row.get("steamid"))
+        if sid:
+            player(sid, row.get("name"))
 
     # Round results
     round_ends = _events(parser, "round_end")
-    rounds = []
-    for i, r in enumerate(round_ends, start=1):
-        rounds.append({
-            "round": i,
-            "winner": r.get("winner"),
-            "reason": r.get("reason"),
-        })
+    rounds = [
+        {"round": i, "winner": r.get("winner"), "reason": r.get("reason")}
+        for i, r in enumerate(round_ends, start=1)
+    ]
 
     # Kills, deaths, assists, headshots, weapons
-    deaths = _events(parser, "player_death")
     timeline = []
-    for d in deaths:
-        attacker = d.get("attacker_steamid")
-        victim = d.get("user_steamid")
-        weapon = d.get("weapon") or "unknown"
+    for d in _events(parser, "player_death"):
+        attacker = valid_sid(d.get("attacker_steamid"))
+        victim = valid_sid(d.get("user_steamid"))
+        assister = valid_sid(d.get("assister_steamid"))
+        weapon = clean_name(d.get("weapon")) or "unknown"
         headshot = bool(d.get("headshot"))
-        assister = d.get("assister_steamid")
-        if attacker and str(attacker) != "None" and str(attacker) != str(victim):
+        if attacker and attacker != victim:
             a = player(attacker, d.get("attacker_name"))
             a["kills"] += 1
             a["weapons"][weapon] += 1
             if headshot:
                 a["headshots"] += 1
-        if victim and str(victim) != "None":
-            v = player(victim, d.get("user_name"))
-            v["deaths"] += 1
-        if assister and str(assister) != "None":
+        if victim:
+            player(victim, d.get("user_name"))["deaths"] += 1
+        if assister and assister != victim:
             player(assister, d.get("assister_name"))["assists"] += 1
         timeline.append({
             "tick": int(d.get("tick", 0) or 0),
             "type": "kill",
-            "attacker": d.get("attacker_name"),
-            "victim": d.get("user_name"),
+            "attacker": clean_name(d.get("attacker_name")),
+            "victim": clean_name(d.get("user_name")),
             "weapon": weapon,
             "headshot": headshot,
         })
 
-    # Damage for ADR (sum of health damage dealt by each attacker)
+    # Damage for ADR (health damage dealt by each attacker to an enemy)
+    utility_weapons = {"hegrenade", "inferno", "molotov", "incgrenade"}
     for h in _events(parser, "player_hurt"):
-        attacker = h.get("attacker_steamid")
-        victim = h.get("user_steamid")
-        if attacker and str(attacker) != "None" and str(attacker) != str(victim):
+        attacker = valid_sid(h.get("attacker_steamid"))
+        victim = valid_sid(h.get("user_steamid"))
+        if attacker and attacker != victim:
             dmg = int(h.get("dmg_health", 0) or 0)
-            player(attacker, h.get("attacker_name"))["damage"] += dmg
-            if h.get("weapon") in {"hegrenade", "inferno", "molotov", "incgrenade"}:
-                player(attacker, h.get("attacker_name"))["utility_damage"] += dmg
+            p = player(attacker, h.get("attacker_name"))
+            p["damage"] += dmg
+            if h.get("weapon") in utility_weapons:
+                p["utility_damage"] += dmg
 
     # Grenades thrown (utility statistics)
     for g in _events(parser, "flashbang_detonate"):
-        sid = g.get("user_steamid")
-        if sid and str(sid) != "None":
+        sid = valid_sid(g.get("user_steamid"))
+        if sid:
             player(sid, g.get("user_name"))["flashes_thrown"] += 1
 
-    # MVPs
-    for m in _events(parser, "round_mvp"):
-        sid = m.get("user_steamid")
-        if sid and str(sid) != "None":
-            player(sid, m.get("user_name"))["mvps"] += 1
+    # MVP: only reported when the demo actually contains round_mvp events
+    mvp_events = _events(parser, "round_mvp")
+    mvp_available = len(mvp_events) > 0
+    if mvp_available:
+        for m in mvp_events:
+            sid = valid_sid(m.get("user_steamid"))
+            if sid:
+                p = player(sid, m.get("user_name"))
+                p["mvps"] = (p["mvps"] or 0) + 1
 
     rounds_played = len(rounds)
     player_list = []
@@ -159,17 +170,28 @@ def main(path):
             "flashes_thrown": p["flashes_thrown"],
             "weapons": dict(sorted(p["weapons"].items(), key=lambda kv: -kv[1])),
         })
+    # Drop players with no activity at all (spectators, bots)
+    player_list = [p for p in player_list if p["kills"] or p["deaths"] or p["assists"] or p["damage"]]
     player_list.sort(key=lambda p: (-p["kills"], p["deaths"]))
+
+    warnings = []
+    if not rounds_played:
+        warnings.append("No round_end events found; round results unavailable.")
+    if not mvp_available:
+        warnings.append("MVP data is not present in this demo.")
 
     result = {
         "map": map_name,
         "rounds_played": rounds_played,
+        "mvp_available": mvp_available,
         "players": player_list,
         "rounds": rounds,
         "timeline": timeline[:500],
-        "warnings": [] if rounds_played else ["No round_end events found; round results unavailable."],
+        "warnings": warnings,
     }
-    sys.stdout.write(json.dumps(result))
+    # Replace NaN/Infinity (invalid in JSON) with null
+    safe = json.loads(json.dumps(result), parse_constant=lambda c: None)
+    sys.stdout.write(json.dumps(safe))
 
 
 if __name__ == "__main__":
